@@ -43,6 +43,7 @@ function thresholds() {
   };
   for (const [step, slo] of Object.entries(SLO.steps || {})) {
     const rules = [];
+    if (slo.p50) rules.push(rule(`p(50)<${slo.p50}`));
     if (slo.p95) rules.push(rule(`p(95)<${slo.p95}`));
     if (slo.p99) rules.push(rule(`p(99)<${slo.p99}`));
     if (rules.length) t[`http_req_duration{name:${step}}`] = rules;

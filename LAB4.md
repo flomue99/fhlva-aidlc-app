@@ -157,3 +157,44 @@ about half of the notification requests hit the canary):
 **Result:** the p50 (19.1 ms) lies between the stable pod (~8 ms) and the canary (~31 ms) and hides how
 slow the canary is. The p95 (44.9 ms) shows it: it is the canary's own value. The k6 Job reports ✓
 because 44.9 ms is far below 500 ms.
+
+## Step 4 — Make the gate catch it
+
+The gate stayed green in steps 2 and 3: the SLO (p95 < 500 ms) is far too loose for a feature that costs
+~25 ms. We tightened it in two attempts.
+
+### Attempt 1: p95 < 30 ms
+
+`notifications_list` p95 500 → 30 ms (`31bc484`), between the gate's p95 without the flag (13–15 ms) and with
+it (49–53 ms). As the guide warns, the SLO change alone did not re-run the gate, so we released the canary
+again with the flag `"false"` (`87dc724`), to then switch it back on:
+
+| Attempt | Flag | `notifications_list` p50 | p95 | Requests | Gate |
+|---|---|---|---|---|---|
+| 1 | off | 10.4 ms | **113 ms** | 15 (aborted after 7 s) | ✗ → rollback |
+| retry | off | 10.5 ms | **94 ms** | 15 (aborted after 7 s) | ✗ → rollback, `Stalled` |
+
+```text
+    http_req_duration{name:notifications_list}
+    ✗ 'p(95)<30' p(95)=113.27ms
+level=error msg="thresholds on metrics 'http_req_duration{name:notifications_list}' were crossed;
+  at least one has abortOnFail enabled, stopping test prematurely"
+```
+
+**Result:** the tight p95 blocks even the release **without** the feature. The gate starts right after the
+rollout; the first requests to the fresh canary pod take up to 340 ms, and with only ~15 requests these
+few outliers decide the p95. No p95 threshold separates the two cases reliably: a cold pod without the flag
+(94–113 ms) is slower than a warm pod with it (49–53 ms). The median does separate them: ~10 ms without,
+31–34 ms with the flag.
+
+### Attempt 2: p50 < 20 ms
+
+`script.js` only supported p95/p99 per step, so we added p50 (one line in `thresholds()`):
+
+```js
+    if (slo.p50) rules.push(rule(`p(50)<${slo.p50}`));
+```
+
+```json
+    "notifications_list": { "p50": 20, "p95": 500, "errorRate": 0.01, "slo": "request-success-rate" }
+```
