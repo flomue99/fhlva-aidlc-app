@@ -51,7 +51,7 @@ spec:
         tag: latest
     health-notification-service:
       image:
-        tag: v4
+        tag: v5
     statistics-service:
       image:
         tag: v2

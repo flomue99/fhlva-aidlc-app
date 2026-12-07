@@ -22,7 +22,10 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 @RestController
 @RequestMapping("/notifications/warnings")
@@ -42,6 +45,22 @@ public class WarningController {
     @Value("${FEATURE_LIVE_WARNINGS:false}")
     private boolean liveWarnings;
 
+    /**
+     * Feature flag FEATURE_CACHED_LIVE_WARNINGS (off by default, G2 Lab 4 stretch): like
+     * FEATURE_LIVE_WARNINGS, but the live evaluation runs at most once per user every
+     * LIVE_WARNINGS_CACHE_SECONDS (default 60). Warnings are at most a minute old instead of up to
+     * five, and only the first GET /notifications/warnings per user and minute pays the 7 calls to
+     * the tracking service. The cost moves from every request into the tail: a gate that only looks
+     * at the median does not see it. The cache is per pod and in memory.
+     */
+    @Value("${FEATURE_CACHED_LIVE_WARNINGS:false}")
+    private boolean cachedLiveWarnings;
+
+    @Value("${LIVE_WARNINGS_CACHE_SECONDS:60}")
+    private long liveWarningsCacheSeconds;
+
+    private final Map<UUID, Instant> lastLiveEvaluation = new ConcurrentHashMap<>();
+
     public WarningController(NotificationService notificationService,
                              ConsumptionEvaluationScheduler evaluator) {
         this.notificationService = notificationService;
@@ -51,6 +70,8 @@ public class WarningController {
     @PostConstruct
     void logFeatureFlags() {
         log.info("Feature LIVE_WARNINGS {}", liveWarnings ? "ON" : "off");
+        log.info("Feature CACHED_LIVE_WARNINGS {} (cache {} s)",
+                cachedLiveWarnings ? "ON" : "off", liveWarningsCacheSeconds);
     }
 
     /**
@@ -65,7 +86,7 @@ public class WarningController {
             @RequestParam(defaultValue = "20") int size) {
 
         UUID userId = extractUserId(jwt);
-        if (liveWarnings) {
+        if (liveWarnings || (cachedLiveWarnings && liveEvaluationDue(userId))) {
             evaluator.evaluateUserLive(userId);
         }
         Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "triggeredAt"));
@@ -85,6 +106,20 @@ public class WarningController {
         UUID userId = extractUserId(jwt);
         WarningResponse response = notificationService.acknowledge(id, userId);
         return ResponseEntity.ok(response);
+    }
+
+    /** True at most once per user and cache period; records the evaluation time atomically. */
+    private boolean liveEvaluationDue(UUID userId) {
+        Instant now = Instant.now();
+        boolean[] due = {false};
+        lastLiveEvaluation.compute(userId, (id, last) -> {
+            if (last == null || !now.isBefore(last.plusSeconds(liveWarningsCacheSeconds))) {
+                due[0] = true;
+                return now;
+            }
+            return last;
+        });
+        return due[0];
     }
 
     private UUID extractUserId(Jwt jwt) {
