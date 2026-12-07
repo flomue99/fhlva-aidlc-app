@@ -51,13 +51,14 @@ spec:
         tag: latest
     health-notification-service:
       image:
-        tag: v4
+        tag: v5
+      env:
+        FEATURE_CACHED_LIVE_WARNINGS: "true"
       canary:
-        enabled: true
+        enabled: false
         tag: v5
         replicas: 1
-        env:
-          FEATURE_CACHED_LIVE_WARNINGS: "true"
+        env: {}
     statistics-service:
       image:
         tag: v2
