@@ -252,12 +252,61 @@ Reasons:
 - It writes to the database on a read path, and its cost grows with load (7 calls to
   `beer-tracking-service` per list request).
 
-Next step: make it faster (one summary call for 7 days instead of 7 calls, no writes on the read path),
-build `v5`, and release it again behind the flag through the same gate.
+Next step: make it faster, build `v5`, and release it again behind the flag through the same gate. We did
+that in step 6.
 
-## Step 6 — Stretch
+## Step 6 — Stretch: our own feature, `FEATURE_CACHED_LIVE_WARNINGS`
 
-Not done.
+Our own feature behind a flag, and at the same time the "make it faster" option from step 5: like
+`FEATURE_LIVE_WARNINGS`, but the live evaluation runs **at most once per user every 60 s**
+(`LIVE_WARNINGS_CACHE_SECONDS`, in memory per pod). Warnings are at most 1 minute old instead of up to 5, and
+only the first list call per user and minute pays the 7 calls to `beer-tracking-service`. The cost moves from
+every request into the tail. Question: does any gate notice it?
+
+```java
+        if (liveWarnings || (cachedLiveWarnings && liveEvaluationDue(userId))) {
+            evaluator.evaluateUserLive(userId);
+        }
+```
+
+Code in `WarningController.java` (`7a9e416`), image `v5`. Same path as steps 1–5:
+
+| Run | Commit | `notifications_list` p50 | p95 | p99 | max | Acks | Gate |
+|---|---|---|---|---|---|---|---|
+| staging `v5`, flag off | `7a9e416` | 8.0 ms | 12.4 ms | 21.2 ms | 245 ms | 0 | ✓ |
+| staging `v5`, flag on | `9c13f08` | 8.6 ms | 17.2 ms | 36.6 ms | 329 ms | 5 | ✓ |
+| prod canary `v5`, flag on | `38a6035` | 8.2 ms | 18.1 ms | 207 ms | 711 ms | 11 | ✓ |
+| prod traffic, both tracks (k6 Job, 2 min) | – | 6.9 ms | 9.9 ms | 27.2 ms | 47 ms | – | ✓ |
+| prod `v5` promoted, flag on | `220f90d` | 7.9 ms | 13.6 ms | 39.5 ms | 311 ms | 5 | ✓ |
+
+For comparison, `FEATURE_LIVE_WARNINGS` in staging (step 2): p50 30.6 ms, p95 48.8 ms, p99 78.6 ms, 121 acks.
+
+**Prediction (before switching it on):** with 5 gate users and a 60 s cache only ~5 of 121 list requests pay
+the evaluation (~4 %): p50 unchanged, p95 slightly up, p99 clearly up, gate ✓. **Correct:** p50 8.0 → 8.6 ms,
+p95 12.4 → 17.2 ms, p99 21.2 → 36.6 ms. Each user acknowledges one warning (5 acks instead of 0), so the
+warnings do appear.
+
+**Would a gate have caught it?**
+
+| Gate SLO for `notifications_list` | Measured (staging / prod canary) | Caught? |
+|---|---|---|
+| course placeholder p95 < 1000 ms | 17.2 / 18.1 ms | no |
+| our Lab 3 SLO p95 < 500 ms | 17.2 / 18.1 ms | no |
+| run 1 p95 < 400 ms | 17.2 / 18.1 ms | no |
+| step 4.1 p95 < 30 ms | 17.2 / 18.1 ms | no |
+| our final SLO p50 < 20 ms | 8.6 / 8.2 ms | no |
+| a p99 SLO, e.g. p99 < 100 ms | 36.6 / 207 ms | only on the cold canary, not reliably |
+
+No gate notices the feature: our median SLO by design, the p95 SLOs because only ~4 % of the requests are
+slower. A p99 SLO would see it, but only by chance: with 121 requests the p99 is the second-slowest request,
+and it depends mostly on whether the pod is cold.
+
+**Decision:** we shipped it (`220f90d`): prod `health-notification-service` `v5` with
+`FEATURE_CACHED_LIVE_WARNINGS: "true"`, canary ended; the prod gate passed (p50 7.9 ms, p95 13.6 ms). This
+time not noticing is the right result: users get fresher warnings, and the cost is one ~25 ms evaluation
+per user and minute instead of on every request. Limits: the cache is per pod (with more replicas each pod
+evaluates once per user and minute) and never shrinks; a user who opens the page rarely still pays the
+full evaluation on that request.
 
 ---
 
@@ -273,6 +322,8 @@ Not done.
 | 4.2 prod canary | off | p50 < 20 ms | 7.9 ms | 12.2 ms | ✓ |
 | 4.2 prod canary | on | p50 < 20 ms | 34.7 / 33.4 ms | 142 / 208 ms | ✗ ✗ `Stalled` (caught) |
 | 5 both stages `v4` | off | p50 < 20 ms | 7.5–7.9 ms | 12.6–13.3 ms | ✓ |
+| 6 staging `v5` | `CACHED_LIVE_WARNINGS` on | p50 < 20 ms | 8.6 ms | 17.2 ms | ✓ (not noticed) |
+| 6 prod `v5` promoted | `CACHED_LIVE_WARNINGS` on | p50 < 20 ms | 7.9 ms | 13.6 ms | ✓ |
 
 All runs: 0 % failed requests.
 
@@ -288,5 +339,8 @@ All runs: 0 % failed requests.
   canary, p50 was 19.1 ms (between both tracks), p95 44.9 ms (the canary's own value).
 - **A gate can fail by chance:** in step 3 the cold canary failed the gate once (p95 561 ms after 3 requests)
   and passed on the retry. Flux's single retry hides such flaky failures.
+- **What the gate does not see is a design decision:** our own cached feature (step 6) moves the cost into
+  ~4 % of the requests. No median or p95 SLO notices it, and here that is the right result. A slowdown that
+  hits only the tail needs a p99 SLO and many more requests than a 1-minute gate makes.
 - **Flux rolls back by itself but retries only once,** then `Stalled`. Only a commit to the HelmRelease starts
   a new attempt; an SLO change in `load/` alone does not.
