@@ -51,10 +51,10 @@ spec:
         tag: latest
     health-notification-service:
       image:
-        tag: v4
+        tag: latest
     statistics-service:
       image:
-        tag: v3
+        tag: v2
     frontend:
       image:
         tag: latest
