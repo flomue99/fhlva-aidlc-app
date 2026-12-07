@@ -52,6 +52,8 @@ spec:
     health-notification-service:
       image:
         tag: v5
+      env:
+        FEATURE_CACHED_LIVE_WARNINGS: "true"
     statistics-service:
       image:
         tag: v2
