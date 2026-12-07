@@ -56,7 +56,8 @@ spec:
         enabled: true
         tag: v4
         replicas: 1
-        env: {}
+        env:
+          FEATURE_LIVE_WARNINGS: "true"
     statistics-service:
       image:
         tag: v2
