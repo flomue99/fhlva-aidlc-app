@@ -224,3 +224,69 @@ canary **without** the flag (checked: `FEATURE_LIVE_WARNINGS` is no longer in th
 **Result:** with p50 < 20 ms the gate passes v4 without the flag (7.9 ms) and stops it with the flag
 (33–35 ms), twice in a row. The median is robust against the few slow first requests of a fresh pod; the
 p95 is not, with only 15 requests before the gate aborts.
+
+## Step 5 — Decide
+
+**Ship the code, not the feature** (`94918b3`): `health-notification-service` `v4` without the flag in both
+stages, canary ended. The prod gate stayed on and judged this release too:
+
+```yaml
+    health-notification-service:
+      image:
+        tag: v4
+      canary:
+        enabled: false
+```
+
+| Stage | `notifications_list` p50 | p95 | Requests | Gate |
+|---|---|---|---|---|
+| staging | 7.9 ms | 13.3 ms | 121 | ✓ |
+| prod | 7.5 ms | 12.6 ms | 121 | ✓ |
+
+Final state: both HelmReleases `READY True`, one `stable` `v4` pod each, no flag.
+
+Reasons:
+- The feature makes every notifications list 4× slower (gate, warm pods: p50 7.7 → 30.6 ms, p99 19 → 79 ms),
+  for every user and every page view.
+- The benefit is small: warnings appear at once instead of after at most 5 minutes (scheduler).
+- It writes to the database on a read path, and its cost grows with load (7 calls to
+  `beer-tracking-service` per list request).
+
+Next step: make it faster (one summary call for 7 days instead of 7 calls, no writes on the read path),
+build `v5`, and release it again behind the flag through the same gate.
+
+## Step 6 — Stretch
+
+Not done.
+
+---
+
+## Summary
+
+| Step | Flag | SLO (`notifications_list`) | p50 | p95 | Gate |
+|---|---|---|---|---|---|
+| start (`latest`) | – | p95 < 500 ms | 8.1 ms | 13.3 ms | ✓ |
+| 1 staging `v4` | off | p95 < 500 ms | 7.7 ms | 14.5 ms | ✓ |
+| 2 staging `v4` | on | p95 < 500 ms | 30.6 ms | 48.8 ms | ✓ (not noticed) |
+| 3 prod canary | on | p95 < 500 ms | 155 ms / 34 ms | 561 ms / 52.5 ms | ✗ (cold pod), retry ✓ |
+| 4.1 prod canary | off | p95 < 30 ms | 10.4 ms | 113 / 94 ms | ✗ ✗ `Stalled` (wrong release blocked) |
+| 4.2 prod canary | off | p50 < 20 ms | 7.9 ms | 12.2 ms | ✓ |
+| 4.2 prod canary | on | p50 < 20 ms | 34.7 / 33.4 ms | 142 / 208 ms | ✗ ✗ `Stalled` (caught) |
+| 5 both stages `v4` | off | p50 < 20 ms | 7.5–7.9 ms | 12.6–13.3 ms | ✓ |
+
+All runs: 0 % failed requests.
+
+## Conclusions
+
+- **Deploy ≠ release:** the same image `v4` passes with the flag off and is stopped with it on.
+- **The gate only knows what it is told:** with our Lab 3 SLO (p95 < 500 ms) a 4× slower list passed.
+- **A tight p95 blocks the wrong release:** the gate measures a freshly started pod and aborts after ~15
+  requests, so a few slow first requests decide the p95. p95 < 30 ms stopped v4 even without the flag.
+- **The median separates feature from noise:** p50 < 20 ms passed every release without the flag
+  (7.5–10.5 ms) and stopped both releases with it (33–35 ms). We added p50 support to `script.js` for this.
+- **The median hides a canary on mixed traffic, the tail shows it:** with about half of the requests on the
+  canary, p50 was 19.1 ms (between both tracks), p95 44.9 ms (the canary's own value).
+- **A gate can fail by chance:** in step 3 the cold canary failed the gate once (p95 561 ms after 3 requests)
+  and passed on the retry. Flux's single retry hides such flaky failures.
+- **Flux rolls back by itself but retries only once,** then `Stalled`. Only a commit to the HelmRelease starts
+  a new attempt; an SLO change in `load/` alone does not.
