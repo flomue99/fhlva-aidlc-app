@@ -101,3 +101,59 @@ gate ✓ [ 100% ] 00/05 VUs  1m0s  2.00 iters/s
 **Was the prediction right?** Yes. `notifications_list` is 4× slower at the median (7.7 → 30.6 ms) and
 3.4× at p95 (14.5 → 48.8 ms), but far below 500 ms: the gate stays green. Side effect: the live evaluation
 creates warnings at once, so every visit now also acknowledges one (121 instead of 0 requests).
+
+## Step 3 — Ship it to a subset: canary in prod with the flag on
+
+Prod still ran the `statistics-service` v2 canary from the group guide. We promoted it first (`0691bb8`,
+guide step 9), so that only one canary runs while the gate tests through the canary Service.
+
+Then the gate on in prod and our canary with the flag only in `canary.env` (`5c25970`):
+
+```yaml
+  test:
+    enable: true
+  …
+    health-notification-service:
+      image:
+        tag: latest
+      canary:
+        enabled: true
+        tag: v4
+        replicas: 1
+        env:
+          FEATURE_LIVE_WARNINGS: "true"
+```
+
+Gate on prod (tests through the canary Service only):
+
+| Attempt | `notifications_list` p50 / p95 | `notifications_acknowledge` p95 | Requests | Gate |
+|---|---|---|---|---|
+| 1 | 155 ms / **561 ms** | 184 ms | 3 (aborted after 1.3 s) | ✗ → rollback |
+| 2 (retry) | 34 ms / 52.5 ms | 23.5 ms | 121 (full 1 min) | ✓ |
+
+```text
+attempt 1:
+    http_req_duration{name:notifications_list}
+    ✗ 'p(95)<500' p(95)=560.56ms
+level=error msg="thresholds on metrics 'http_req_duration{name:notifications_list}' were crossed;
+  at least one has abortOnFail enabled, stopping test prematurely"
+attempt 2:
+    http_req_duration{name:notifications_list}
+    ✓ 'p(95)<500' p(95)=52.54ms
+gate ✓ [ 100% ] 00/05 VUs  1m0s  2.00 iters/s
+```
+
+The first attempt failed only because the canary pod was cold: 3 requests after 1.3 s, p95 561 ms. The
+retry on the warm pod passed. With 500 ms the gate does not catch the feature; it only fails by chance.
+
+Traffic on prod, both tracks (`kubectl apply -f load/k8s/job.yaml`, profile `smoke`, 1 VU, 2 min, 113 visits,
+about half of the notification requests hit the canary):
+
+| Step | p50 | p95 | p99 | max | Errors |
+|---|---|---|---|---|---|
+| `notifications_list` | 19.1 ms | 44.9 ms | 64.5 ms | 1.06 s | 0 % |
+| `notifications_acknowledge` | 8.0 ms | 14.4 ms | 51.2 ms | 85 ms | 0 % |
+
+**Result:** the p50 (19.1 ms) lies between the stable pod (~8 ms) and the canary (~31 ms) and hides how
+slow the canary is. The p95 (44.9 ms) shows it: it is the canary's own value. The k6 Job reports ✓
+because 44.9 ms is far below 500 ms.
