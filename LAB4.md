@@ -198,3 +198,29 @@ few outliers decide the p95. No p95 threshold separates the two cases reliably: 
 ```json
     "notifications_list": { "p50": 20, "p95": 500, "errorRate": 0.01, "slo": "request-success-rate" }
 ```
+
+As in attempt 1, the SLO change alone did not re-run the gate, and prod was `Stalled`. We released the
+canary again, first without the flag (`fdda991`, `env: {}`), then with it (`cc88c9b`):
+
+| Release | Flag | `notifications_list` p50 | p95 | Requests | Gate |
+|---|---|---|---|---|---|
+| `fdda991` | off | 7.9 ms ✓ | 12.2 ms ✓ | 121 (full 1 min) | ✓ |
+| `cc88c9b`, attempt 1 | on | **34.7 ms** ✗ | 142 ms ✓ | 15 (aborted after 7 s) | ✗ → rollback |
+| `cc88c9b`, retry | on | **33.4 ms** ✗ | 208 ms ✓ | 15 (aborted after 7 s) | ✗ → rollback, `Stalled` |
+
+```text
+    http_req_duration{name:notifications_list}
+    ✗ 'p(50)<20' p(50)=34.67ms
+    ✓ 'p(95)<500' p(95)=141.79ms
+    http_req_failed
+    ✓ 'rate<0.01' rate=0.00%
+level=error msg="thresholds on metrics 'http_req_duration{name:notifications_list}' were crossed;
+  at least one has abortOnFail enabled, stopping test prematurely"
+```
+
+Flux: upgrade → gate ✗ → rollback → retry → gate ✗ → `Stalled` (`RetriesExceeded`). Prod went back to the
+canary **without** the flag (checked: `FEATURE_LIVE_WARNINGS` is no longer in the canary pod's env).
+
+**Result:** with p50 < 20 ms the gate passes v4 without the flag (7.9 ms) and stops it with the flag
+(33–35 ms), twice in a row. The median is robust against the few slow first requests of a fresh pod; the
+p95 is not, with only 15 requests before the gate aborts.
